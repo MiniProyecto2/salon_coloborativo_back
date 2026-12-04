@@ -2,6 +2,9 @@ import { Router } from 'express';
 import { HttpError } from '../errors/HttpError.js';
 import { requireAuth } from '../middlewares/auth.middleware.js';
 import { crearSala, listarSalas, modificarSala, consultarSala } from '../repositories/roomRepository.js';
+import { AccessToken } from 'livekit-server-sdk';
+import { profile } from 'console';
+import { db } from '../config/firebase.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -76,6 +79,44 @@ router.delete('/:id', async (req, res) => {
   /* #swagger.responses[404] = { description: 'La sala no existe o pertenece a otro usuario' } */
   await modificarSala(req.user!.uid, req.params.id);
   res.sendStatus(204);
+});
+
+router.post('/:id/livekit-token', requireAuth, async (req, res) => {
+  const uid = req.user!.uid;
+
+  const id = req.params.id;
+  if (typeof id !== 'string') {
+    throw new HttpError(400, 'ID invalido');
+  }
+
+  // Mira si la sala existe
+  const sala = await consultarSala(id, uid);
+
+  // Consulta firebase
+  const perfil = await db.collection('users').doc(uid).get();
+  if (!perfil.exists) {
+    return res.status(404).json({ error: 'Perfil no encontrado' });
+  }
+
+  // nombre de usuario del video
+  const nombre: string = perfil.get('username') ?? req.user!.name ?? 'Participante';
+
+
+  // Generar token de LiveKit
+  const token = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, {
+    identity: uid,
+    name: nombre,
+    ttl: '2h',
+  });
+
+  token.addGrant({
+    room: sala.id,
+    roomJoin: true,
+    canPublish: true,
+    canSubscribe: true,
+  });
+
+  res.json({ token: await token.toJwt(), serverURL: process.env.LIVEKIT_SERVER_URL });
 });
 
 export default router;
