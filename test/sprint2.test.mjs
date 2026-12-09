@@ -175,7 +175,9 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   const [aislado] = await entrar(tokenA, other.id);
   const unirAV = socket => socket.timeout(5000).emitWithAck('av:join');
   const medios = (socket, estado) => socket.timeout(5000).emitWithAck('av:state', estado);
-  assert.ok(Array.isArray((await unirAV(anfitrion)).iceServers));
+  const { iceServers } = await unirAV(anfitrion);
+  assert.ok(Array.isArray(iceServers) && iceServers.length > 0);
+  assert.ok(iceServers.every(({ urls }) => /^(stuns?|turns?):/.test(urls)));
   assert.deepEqual(await medios(anfitrion, { cam: true, pantalla: true, audioPantalla: true }), { aceptado: true });
   const listaAV = evento(invitado, 'av:participants', lista => lista.length === 2);
   await unirAV(invitado);
@@ -202,6 +204,10 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   const oferta = evento(invitado, 'av:signal', dato => Boolean(dato.descripcion));
   anfitrion.emit('av:signal', { destino: invitado.id, descripcion });
   assert.deepEqual(await oferta, { origen: anfitrion.id, descripcion });
+  const candidatoValido = { candidate: 'candidate:1 1 UDP 1 127.0.0.1 10000 typ host', sdpMid: '0', sdpMLineIndex: 0, usernameFragment: 'ice1' };
+  const candidatoRecibido = evento(invitado, 'av:signal', dato => typeof dato.candidato?.candidate === 'string');
+  anfitrion.emit('av:signal', { destino: invitado.id, candidato: candidatoValido });
+  assert.deepEqual(await candidatoRecibido, { origen: anfitrion.id, candidato: candidatoValido });
   let mensajesAjenos = 0;
   aislado.on('room:message', () => mensajesAjenos++);
   const enviar = (texto, id = randomUUID()) => anfitrion.timeout(6000).emitWithAck('room:send', { id, texto });

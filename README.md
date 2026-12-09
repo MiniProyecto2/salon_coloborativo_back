@@ -14,7 +14,7 @@ El frontend se conecta al servicio Socket.IO mediante `VITE_REALTIME_URL` con el
 | `av:state` | Cliente a servidor | Actualiza estados y responde `{ aceptado }`. Varias sesiones pueden presentar al mismo tiempo. |
 | `av:leave` | Cliente a servidor | Retira la sesión AV y su presentación. Las demás presentaciones siguen activas. |
 
-Configura `WEBRTC_ICE_URLS`, `WEBRTC_TURN_USERNAME` y `WEBRTC_TURN_CREDENTIAL` en el servicio de tiempo real antes de probar entre redes. Usa credenciales TURN dedicadas al servicio. El navegador las recibe después de que el servidor autoriza la sala. Configura CORS para el origen del frontend e indica la URL HTTPS del servicio en Vercel. La captura requiere HTTPS o localhost.
+Sin una lista ICE válida, el servicio usa STUN de Google. Para redes que bloquean la conexión directa, configura `WEBRTC_ICE_URLS` con servidores TURN y establece `WEBRTC_TURN_USERNAME` y `WEBRTC_TURN_CREDENTIAL` en el servicio de tiempo real. Usa credenciales TURN dedicadas al servicio. El navegador las recibe después de que el servidor autoriza la sala. La ruta `/health` reporta si hay STUN y TURN configurados sin revelar credenciales. Configura CORS para el origen del frontend e indica la URL HTTPS del servicio en Vercel. La captura requiere HTTPS o localhost.
 
 Ejecuta la regresión local con `npx firebase-tools@14 emulators:exec --project demo-sprint45 --config test/firebase.json --only auth,firestore "npm test"`. El escenario comprueba salas, chat, presencia, aislamiento de ofertas y presentaciones simultáneas. La transmisión de video y audio entre dispositivos se comprueba desde la interfaz.
 

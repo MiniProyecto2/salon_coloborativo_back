@@ -6,12 +6,23 @@ import { obtenerPerfil } from './repositories/userRepository.js';
 import { auth, db } from './config/firebase.js';
 import { allowedOrigins } from './config/cors.js';
 
+const stunPredeterminado = { urls: 'stun:stun.l.google.com:19302' };
+const turnUsuario = process.env.WEBRTC_TURN_USERNAME?.trim();
+const turnClave = process.env.WEBRTC_TURN_CREDENTIAL;
+const urlsIce = (process.env.WEBRTC_ICE_URLS ?? '').split(',').map(url => url.trim())
+  .filter(url => /^stuns?:/.test(url) || (/^turns?:/.test(url) && turnUsuario && turnClave));
+const iceServers = urlsIce.length ? urlsIce.map(urls => urls.startsWith('turn')
+  ? { urls, username: turnUsuario, credential: turnClave }
+  : { urls }) : [stunPredeterminado];
+const tieneTurn = iceServers.some(({ urls }) => /^turns?:/.test(urls));
+
 const server = createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
       status: 'ok',
       presentacionesSimultaneas: true,
       audioPantalla: true,
+      ice: { stun: iceServers.some(({ urls }) => /^stuns?:/.test(urls)), turn: tieneTurn },
     }));
     return;
   }
@@ -41,11 +52,6 @@ type Cursor = { id: string; seconds: number; nanoseconds: number };
 type Mensaje = { id: string; uid: string; nombre: string; texto: string; fecha: Timestamp };
 type Participante = { uid: string; nombre: string; photoURL: string | null };
 type Medios = { mic: boolean; cam: boolean; pantalla: boolean; audioPantalla: boolean };
-
-const urlsIce = (process.env.WEBRTC_ICE_URLS ?? '').split(',').map(url => url.trim()).filter(url => /^(stuns?|turns?):/.test(url));
-const iceServers = urlsIce.map(urls => urls.startsWith('turn')
-  ? { urls, username: process.env.WEBRTC_TURN_USERNAME, credential: process.env.WEBRTC_TURN_CREDENTIAL }
-  : { urls });
 
 function publicarMedios(canal: string) {
   const participantes = [];
@@ -147,12 +153,15 @@ io.on('connection', socket => {
       destino.emit('av:signal', { origen: socket.id, descripcion: { type: descripcion.type, sdp: descripcion.sdp } });
       return;
     }
-    const candidato = entrada.candidato as { candidate?: unknown; sdpMid?: unknown; sdpMLineIndex?: unknown } | null;
+    const candidato = entrada.candidato as {
+      candidate?: unknown; sdpMid?: unknown; sdpMLineIndex?: unknown; usernameFragment?: unknown;
+    } | null;
     if (typeof candidato?.candidate === 'string' && candidato.candidate.length <= 2048) {
       destino.emit('av:signal', { origen: socket.id, candidato: {
         candidate: candidato.candidate,
         sdpMid: typeof candidato.sdpMid === 'string' ? candidato.sdpMid.slice(0, 32) : null,
         sdpMLineIndex: Number.isInteger(candidato.sdpMLineIndex) ? candidato.sdpMLineIndex : null,
+        usernameFragment: typeof candidato.usernameFragment === 'string' ? candidato.usernameFragment.slice(0, 256) : null,
       } });
     }
   });
