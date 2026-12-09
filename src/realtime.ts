@@ -1,29 +1,10 @@
 import { createServer } from 'node:http';
-import { Timestamp } from 'firebase-admin/firestore';
-import { Server, type Socket } from 'socket.io';
-import { allowedOrigins } from './config/cors.js';
-import { auth } from './config/firebase.js';
-import { HttpError } from './errors/HttpError.js';
-import { consultarSala, rooms } from './repositories/roomRepository.js';
+import { Server } from 'socket.io';
+import { FieldPath, Timestamp } from 'firebase-admin/firestore';
+import { idSalaValido, rooms, salaParaUsuario } from './repositories/roomRepository.js';
 import { obtenerPerfil } from './repositories/userRepository.js';
-
-type Ack<T> = (payload: T) => void;
-type Cursor = { id: string; seconds: number; nanoseconds: number };
-type Participante = { uid: string; nombre: string };
-type Mensaje = Participante & { id: string; texto: string; fecha: string; cursor: Cursor };
-type SalaSocket = {
-  id: string;
-  nombre: string;
-  materia: string;
-  descripcion: string;
-  publica: boolean;
-  createdAt: string;
-  anfitrion: boolean;
-};
-
-const TAM_PAGINA = 30;
-const MAX_TEXTO = 1000;
-const ID_MENSAJE = /^[A-Za-z0-9_-]{8,64}$/;
+import { auth, db } from './config/firebase.js';
+import { allowedOrigins } from './config/cors.js';
 
 const server = createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
@@ -51,197 +32,219 @@ io.use(async (socket, next) => {
   }
 });
 
-const presencia = new Map<string, Map<string, { uid: string; nombre: string; sockets: Set<string> }>>();
-const vigilantes = new Map<string, () => void>();
+const PAGE_SIZE = 50;
+type Cursor = { id: string; seconds: number; nanoseconds: number };
+type Mensaje = { id: string; uid: string; nombre: string; texto: string; fecha: Timestamp };
+type Participante = { uid: string; nombre: string };
+type Medios = { mic: boolean; cam: boolean; pantalla: boolean };
 
-function canal(id: string) {
-  return `room:${id}`;
-}
+const urlsIce = (process.env.WEBRTC_ICE_URLS ?? '').split(',').map(url => url.trim()).filter(url => /^(stuns?|turns?):/.test(url));
+const iceServers = urlsIce.map(urls => urls.startsWith('turn')
+  ? { urls, username: process.env.WEBRTC_TURN_USERNAME, credential: process.env.WEBRTC_TURN_CREDENTIAL }
+  : { urls });
 
-function mensajesDe(id: string) {
-  return rooms.doc(id).collection('messages');
-}
-
-function participantes(id: string): Participante[] {
-  return [...(presencia.get(id)?.values() ?? [])].map(({ uid, nombre }) => ({ uid, nombre }));
-}
-
-function publicarParticipantes(id: string) {
-  io.to(canal(id)).emit('room:participants', participantes(id));
-}
-
-function salaPara(room: FirebaseFirestore.DocumentData, uid: string): SalaSocket {
-  return {
-    id: room.id,
-    nombre: room.nombre,
-    materia: room.materia,
-    descripcion: room.descripcion,
-    publica: room.publica,
-    createdAt: room.createdAt,
-    anfitrion: room.ownerUid === uid,
-  };
-}
-
-function aMensaje(doc: FirebaseFirestore.QueryDocumentSnapshot): Mensaje | null {
-  const data = doc.data();
-  const creado = data.createdAt;
-  if (!(creado instanceof Timestamp) || typeof data.uid !== 'string' || typeof data.texto !== 'string') return null;
-  const nombre = typeof data.nombre === 'string' && data.nombre.trim() ? data.nombre : 'Estudiante';
-  const fecha = typeof data.fecha === 'string' ? data.fecha : creado.toDate().toISOString();
-  return {
-    id: doc.id,
-    uid: data.uid,
-    nombre,
-    texto: data.texto,
-    fecha,
-    cursor: { id: doc.id, seconds: creado.seconds, nanoseconds: creado.nanoseconds },
-  };
-}
-
-async function pagina(id: string, antes?: Cursor | null) {
-  let consulta = mensajesDe(id).orderBy('createdAt', 'desc').limit(TAM_PAGINA + 1);
-
-  if (antes && Number.isFinite(antes.seconds) && Number.isFinite(antes.nanoseconds)) {
-    consulta = consulta.startAfter(new Timestamp(antes.seconds, antes.nanoseconds));
+function publicarMedios(canal: string) {
+  const participantes = [];
+  for (const id of io.sockets.adapter.rooms.get(canal) ?? []) {
+    const miembro = io.sockets.sockets.get(id);
+    if (miembro?.data.medios) participantes.push({ id, ...miembro.data.persona, ...miembro.data.medios });
   }
+  io.to(canal).emit('av:participants', participantes);
+}
 
-  const snap = await consulta.get();
-  const hayAnteriores = snap.size > TAM_PAGINA;
-  const docs = hayAnteriores ? snap.docs.slice(0, TAM_PAGINA) : snap.docs;
+const serializar = ({ fecha, ...mensaje }: Mensaje) => ({
+  ...mensaje,
+  fecha: fecha.toDate().toISOString(),
+  cursor: { id: mensaje.id, seconds: fecha.seconds, nanoseconds: fecha.nanoseconds },
+});
+
+async function historial(ref: FirebaseFirestore.CollectionReference, antes?: Cursor) {
+  let query = ref.orderBy('fecha', 'desc').orderBy(FieldPath.documentId(), 'desc');
+  if (antes) query = query.startAfter(new Timestamp(antes.seconds, antes.nanoseconds), antes.id);
+  const snapshot = await query.limit(PAGE_SIZE + 1).get();
   return {
-    pagina: {
-      mensajes: docs.map(aMensaje).filter((mensaje): mensaje is Mensaje => mensaje !== null).reverse(),
-      hayAnteriores,
-    },
+    mensajes: snapshot.docs.slice(0, PAGE_SIZE).reverse().map(doc => serializar(doc.data() as Mensaje)),
+    hayAnteriores: snapshot.size > PAGE_SIZE,
   };
 }
 
-function vigilar(id: string) {
-  if (vigilantes.has(id)) return;
-  const dejar = rooms.doc(id).onSnapshot(async snap => {
-    if (!snap.exists) {
-      io.to(canal(id)).emit('room:closed');
-      return;
-    }
-    const room = snap.data();
-    if (!room) return;
-    const sockets = await io.in(canal(id)).fetchSockets();
-    for (const cliente of sockets) cliente.emit('room:updated', salaPara(room, cliente.data.uid));
-  });
-  vigilantes.set(id, dejar);
+function presencia(canal: string) {
+  const personas = new Map<string, Participante>();
+  for (const id of io.sockets.adapter.rooms.get(canal) ?? []) {
+    const persona = io.sockets.sockets.get(id)?.data.persona as Participante | undefined;
+    if (persona) personas.set(persona.uid, persona);
+  }
+  io.to(canal).emit('room:participants', [...personas.values()]);
 }
 
-function dejarDeVigilarSiVacia(id: string) {
-  if (presencia.get(id)?.size) return;
-  presencia.delete(id);
-  vigilantes.get(id)?.();
-  vigilantes.delete(id);
-}
-
-async function salirDeSala(socket: Socket) {
-  const id: unknown = socket.data.roomId;
-  if (typeof id !== 'string') return;
-  await socket.leave(canal(id));
-  socket.data.roomId = undefined;
-  const sala = presencia.get(id);
-  const persona = sala?.get(socket.data.uid);
-  persona?.sockets.delete(socket.id);
-  if (persona && persona.sockets.size === 0) sala?.delete(socket.data.uid);
-  if (sala && sala.size === 0) presencia.delete(id);
-  publicarParticipantes(id);
-  dejarDeVigilarSiVacia(id);
-}
-
-async function nombreDe(uid: string) {
-  const perfil = await obtenerPerfil(uid);
-  return perfil?.displayName?.trim() || perfil?.username?.trim() || 'Estudiante';
-}
+const confirmar = (callback: unknown): callback is (value: object) => void => typeof callback === 'function';
 
 io.on('connection', socket => {
+  const uid = socket.data.uid as string;
+  let canal: string | undefined;
+  let cancelar: (() => void) | undefined;
+  let incorporando = false;
+  let enviando = false;
   const expiration = setTimeout(() => socket.disconnect(true), Math.max(0, socket.data.expiresAt - Date.now()));
+
+  function salir() {
+    cancelar?.();
+    cancelar = undefined;
+    if (!canal) return;
+    const anterior = canal;
+    canal = undefined;
+    delete socket.data.medios;
+    socket.leave(anterior);
+    presencia(anterior);
+    publicarMedios(anterior);
+  }
+
   socket.once('disconnect', () => {
     clearTimeout(expiration);
-    void salirDeSala(socket);
+    salir();
   });
-  socket.emit('session:ready', { uid: socket.data.uid });
+  socket.emit('session:ready', { uid });
 
-  socket.on('room:join', async (id: unknown, ack?: Ack<{ pagina?: { mensajes: Mensaje[]; hayAnteriores: boolean }; error?: string }>) => {
-    const responder = typeof ack === 'function' ? ack : () => {};
-    if (typeof id !== 'string' || !id.trim()) return responder({ error: 'Sala no encontrada' });
-    try {
-      const room = await consultarSala(id, socket.data.uid);
-      const nombre = await nombreDe(socket.data.uid);
-      if (socket.data.roomId && socket.data.roomId !== id) await salirDeSala(socket);
+  socket.on('av:join', (responder: unknown) => {
+    if (!confirmar(responder) || !canal) return;
+    socket.data.medios ??= { mic: false, cam: false, pantalla: false } satisfies Medios;
+    responder({ iceServers });
+    publicarMedios(canal);
+  });
 
-      socket.data.roomId = id;
-      socket.data.nombre = nombre;
-      await socket.join(canal(id));
-      vigilar(id);
+  socket.on('av:leave', () => {
+    if (!canal || !socket.data.medios) return;
+    delete socket.data.medios;
+    publicarMedios(canal);
+  });
 
-      const sala = presencia.get(id) ?? new Map();
-      const actual = sala.get(socket.data.uid) ?? { uid: socket.data.uid, nombre, sockets: new Set<string>() };
-      actual.nombre = nombre;
-      actual.sockets.add(socket.id);
-      sala.set(socket.data.uid, actual);
-      presencia.set(id, sala);
+  socket.on('av:state', (entrada: Partial<Medios> | null, responder: unknown) => {
+    if (!confirmar(responder) || !canal || !socket.data.medios) return;
+    const estado = socket.data.medios as Medios;
+    if (typeof entrada?.mic === 'boolean') estado.mic = entrada.mic;
+    if (typeof entrada?.cam === 'boolean') estado.cam = entrada.cam;
+    let aceptado = true;
+    if (typeof entrada?.pantalla === 'boolean') {
+      aceptado = !entrada.pantalla || ![...(io.sockets.adapter.rooms.get(canal) ?? [])].some(id =>
+        id !== socket.id && io.sockets.sockets.get(id)?.data.medios?.pantalla === true);
+      if (aceptado) estado.pantalla = entrada.pantalla;
+    }
+    responder({ aceptado });
+    publicarMedios(canal);
+  });
 
-      socket.emit('room:updated', salaPara(room, socket.data.uid));
-      publicarParticipantes(id);
-      try {
-        responder(await pagina(id));
-      } catch {
-        responder({ pagina: { mensajes: [], hayAnteriores: false } });
-      }
-    } catch (error) {
-      const texto = error instanceof HttpError ? error.message : 'No pudimos conectarte a la sala.';
-      responder({ error: texto });
+  socket.on('av:signal', (entrada: { destino?: unknown; descripcion?: unknown; candidato?: unknown } | null) => {
+    if (!canal || !socket.data.medios || typeof entrada?.destino !== 'string' || entrada.destino === socket.id) return;
+    const destino = io.sockets.sockets.get(entrada.destino);
+    if (!destino?.rooms.has(canal) || !destino.data.medios) return;
+    const descripcion = entrada.descripcion as { type?: unknown; sdp?: unknown } | null;
+    if ((descripcion?.type === 'offer' || descripcion?.type === 'answer')
+      && typeof descripcion.sdp === 'string' && descripcion.sdp.length <= 64_000) {
+      destino.emit('av:signal', { origen: socket.id, descripcion: { type: descripcion.type, sdp: descripcion.sdp } });
+      return;
+    }
+    const candidato = entrada.candidato as { candidate?: unknown; sdpMid?: unknown; sdpMLineIndex?: unknown } | null;
+    if (typeof candidato?.candidate === 'string' && candidato.candidate.length <= 2048) {
+      destino.emit('av:signal', { origen: socket.id, candidato: {
+        candidate: candidato.candidate,
+        sdpMid: typeof candidato.sdpMid === 'string' ? candidato.sdpMid.slice(0, 32) : null,
+        sdpMLineIndex: Number.isInteger(candidato.sdpMLineIndex) ? candidato.sdpMLineIndex : null,
+      } });
     }
   });
 
-  socket.on('room:history', async (antes: unknown, ack?: Ack<{ pagina?: { mensajes: Mensaje[]; hayAnteriores: boolean } | null; error?: string }>) => {
-    const responder = typeof ack === 'function' ? ack : () => {};
-    const id = socket.data.roomId;
-    if (typeof id !== 'string') return responder({ error: 'No estás en una sala' });
+  socket.on('room:join', async (id: unknown, responder: unknown) => {
+    if (!confirmar(responder) || incorporando || canal) return;
+    if (!idSalaValido(id)) return responder({ error: 'No encontramos esa sala. Revisa el ID con el anfitrión.' });
+    incorporando = true;
+    const ref = rooms.doc(id);
+    const mensajes = ref.collection('mensajes');
+    const destino = 'sala:' + id;
     try {
-      const cursor = antes && typeof antes === 'object' ? antes as Cursor : null;
-      responder(await pagina(id, cursor));
+      const [room, perfil] = await Promise.all([ref.get(), obtenerPerfil(uid)]);
+      salaParaUsuario(room, uid);
+      if (!perfil) return responder({ error: 'Completa tu perfil para entrar a la sala.' });
+      if (!socket.connected) return;
+      socket.data.persona = { uid, nombre: perfil.displayName };
+      await socket.join(destino);
+      if (!socket.connected) return;
+      canal = destino;
+      cancelar = ref.onSnapshot(snapshot => {
+        try {
+          socket.emit('room:updated', salaParaUsuario(snapshot, uid));
+        } catch {
+          socket.emit('room:closed');
+          salir();
+        }
+      }, () => {
+        socket.emit('room:error', 'Se interrumpió la conexión con la sala. Vuelve a conectar.');
+        salir();
+      });
+      const pagina = await historial(mensajes).catch(() => null);
+      if (!socket.connected || canal !== destino) return;
+      responder({ pagina });
+      presencia(destino);
+    } catch (error) {
+      salir();
+      const status = (error as { status?: number }).status;
+      const mensaje = status === 404 ? 'No encontramos esa sala. Revisa el ID con el anfitrión.'
+        : status === 403 ? 'La sala es privada. Pide ayuda al anfitrión.'
+        : 'No pudimos conectarte. Revisa tu conexión e inténtalo de nuevo.';
+      responder({ error: mensaje });
+    } finally {
+      incorporando = false;
+    }
+  });
+
+  socket.on('room:history', async (antes: Cursor | null, responder: unknown) => {
+    if (!confirmar(responder) || !canal) return;
+    const actual = canal;
+    const ref = rooms.doc(actual.slice('sala:'.length));
+    if (antes !== null && (!antes || !/^[a-f0-9-]{36}$/.test(antes.id)
+      || !Number.isSafeInteger(antes.seconds) || !Number.isInteger(antes.nanoseconds))) {
+      return responder({ error: 'No pudimos cargar el historial. Vuelve a intentarlo.' });
+    }
+    try {
+      salaParaUsuario(await ref.get(), uid);
+      const pagina = await historial(ref.collection('mensajes'), antes ?? undefined);
+      if (canal === actual) responder({ pagina });
     } catch {
-      responder({ pagina: null, error: 'No pudimos cargar el historial.' });
+      responder({ error: 'No pudimos cargar el historial. Vuelve a intentarlo.' });
     }
   });
 
-  socket.on('room:send', async (payload: unknown, ack?: Ack<{ mensaje?: Mensaje; error?: string }>) => {
-    const responder = typeof ack === 'function' ? ack : () => {};
-    const id = socket.data.roomId;
-    if (typeof id !== 'string') return responder({ error: 'No estás en una sala' });
-    const datos = payload && typeof payload === 'object' ? payload as { id?: unknown; texto?: unknown } : {};
-    const texto = typeof datos.texto === 'string' ? datos.texto.trim() : '';
-    if (!texto) return responder({ error: 'Escribe un mensaje.' });
-    if (texto.length > MAX_TEXTO) return responder({ error: 'El mensaje es demasiado largo.' });
-    const idMensaje = typeof datos.id === 'string' && ID_MENSAJE.test(datos.id) ? datos.id : undefined;
+  socket.on('room:send', async (input: { id?: unknown; texto?: unknown } | null, responder: unknown) => {
+    if (!confirmar(responder) || !canal || enviando) return;
+    const texto = typeof input?.texto === 'string' ? input.texto.trim() : '';
+    const id = input?.id;
+    if (!texto || texto.length > 1000 || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) {
+      return responder({ error: 'Escribe un mensaje de hasta 1000 caracteres.' });
+    }
+    const actual = canal;
+    const ref = rooms.doc(actual.slice('sala:'.length));
+    const msg = ref.collection('mensajes').doc(id);
+    const persona = socket.data.persona as Participante;
+    enviando = true;
     try {
-      await consultarSala(id, socket.data.uid);
-      const nombre = typeof socket.data.nombre === 'string' ? socket.data.nombre : await nombreDe(socket.data.uid);
-      const ref = idMensaje ? mensajesDe(id).doc(idMensaje) : mensajesDe(id).doc();
-      const fecha = new Date().toISOString();
-      const createdAt = Timestamp.now();
-      await ref.set({ uid: socket.data.uid, nombre, texto, fecha, createdAt });
-      const mensaje: Mensaje = {
-        id: ref.id,
-        uid: socket.data.uid,
-        nombre,
-        texto,
-        fecha,
-        cursor: { id: ref.id, seconds: createdAt.seconds, nanoseconds: createdAt.nanoseconds },
-      };
-      socket.to(canal(id)).emit('room:message', mensaje);
+      const nuevo = await db.runTransaction(async tx => {
+        salaParaUsuario(await tx.get(ref), uid);
+        const anterior = await tx.get(msg);
+        if (anterior.exists) {
+          if (anterior.get('uid') !== uid) throw new Error('Mensaje duplicado');
+          return false;
+        }
+        tx.create(msg, { id, uid, nombre: persona.nombre, texto, fecha: Timestamp.now() });
+        return true;
+      });
+      const mensaje = serializar((await msg.get()).data() as Mensaje);
+      if (nuevo) io.to(actual).emit('room:message', mensaje);
       responder({ mensaje });
-    } catch (error) {
-      const textoError = error instanceof HttpError ? error.message : 'No pudimos enviar el mensaje.';
-      responder({ error: textoError });
+    } catch {
+      responder({ error: 'No pudimos enviar el mensaje. Revisa tu conexión e inténtalo de nuevo.' });
+    } finally {
+      enviando = false;
     }
   });
 });
-
-const port = Number(process.env.REALTIME_PORT || process.env.PORT || 3001);
+const port = Number(process.env.PORT || 3001);
 server.listen(port, '0.0.0.0', () => console.log(`Socket.IO escuchando en el puerto ${port}`));

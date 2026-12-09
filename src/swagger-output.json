@@ -357,6 +357,40 @@
       }
     },
     "/rooms/{id}": {
+      "get": {
+        "tags": [
+          "Salas"
+        ],
+        "summary": "Consulta una sala por ID y devuelve el rol del usuario",
+        "description": "",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Sala privada"
+          },
+          "404": {
+            "description": "Sala no encontrada"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      },
       "patch": {
         "tags": [
           "Salas"
@@ -389,8 +423,11 @@
           "401": {
             "description": "Sin sesión válida"
           },
+          "403": {
+            "description": "Solo el anfitrión puede hacer cambios"
+          },
           "404": {
-            "description": "La sala no existe o pertenece a otro usuario"
+            "description": "La sala no existe"
           }
         },
         "security": [
@@ -420,8 +457,41 @@
           "401": {
             "description": "Sin sesión válida"
           },
+          "403": {
+            "description": "Solo el anfitrión puede hacer cambios"
+          },
           "404": {
-            "description": "La sala no existe o pertenece a otro usuario"
+            "description": "La sala no existe"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/rooms/{id}/livekit-token": {
+      "post": {
+        "tags": [
+          "Salas"
+        ],
+        "summary": "Entrega un token de LiveKit a un participante autorizado",
+        "description": "",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
           }
         },
         "security": [
