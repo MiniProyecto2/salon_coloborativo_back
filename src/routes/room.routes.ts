@@ -1,10 +1,9 @@
 import { Router } from 'express';
 import { HttpError } from '../errors/HttpError.js';
 import { requireAuth } from '../middlewares/auth.middleware.js';
-import { crearSala, listarSalas, modificarSala, consultarSala } from '../repositories/roomRepository.js';
+import { consultarSala, crearSala, listarSalas, modificarSala } from '../repositories/roomRepository.js';
+import { obtenerPerfil } from '../repositories/userRepository.js';
 import { AccessToken } from 'livekit-server-sdk';
-import { profile } from 'console';
-import { db } from '../config/firebase.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -27,17 +26,6 @@ router.get('/', async (req, res) => {
   res.json(await listarSalas(req.user!.uid));
 });
 
-router.get('/:id', async (req, res) => {
-  // #swagger.tags = ['Salas']
-  // #swagger.summary = 'Consulta una sala por su ID (para unirse)'
-  // #swagger.security = [{ "bearerAuth": [] }]
-  /* #swagger.responses[200] = { description: 'Sala encontrada', schema: { $ref: '#/definitions/Sala' } } */
-  /* #swagger.responses[401] = { description: 'Sin sesión válida' } */
-  /* #swagger.responses[403] = { description: 'La sala es privada' } */
-  /* #swagger.responses[404] = { description: 'La sala no existe' } */
-  res.json(await consultarSala(req.params.id, req.user!.uid));
-});
-
 router.post('/', async (req, res) => {
   // #swagger.tags = ['Salas']
   // #swagger.summary = 'Crea una sala propia con ID único'
@@ -57,6 +45,15 @@ router.post('/', async (req, res) => {
   }));
 });
 
+router.get('/:id', async (req, res) => {
+  // #swagger.tags = ['Salas']
+  // #swagger.summary = 'Consulta una sala por ID y devuelve el rol del usuario'
+  // #swagger.security = [{ "bearerAuth": [] }]
+  /* #swagger.responses[403] = { description: 'Sala privada' } */
+  /* #swagger.responses[404] = { description: 'Sala no encontrada' } */
+  res.json(await consultarSala(req.user!.uid, req.params.id));
+});
+
 router.patch('/:id', async (req, res) => {
   // #swagger.tags = ['Salas']
   // #swagger.summary = 'Renombra una sala propia'
@@ -65,7 +62,8 @@ router.patch('/:id', async (req, res) => {
   /* #swagger.responses[204] = { description: 'Sala renombrada' } */
   /* #swagger.responses[400] = { description: 'Datos inválidos' } */
   /* #swagger.responses[401] = { description: 'Sin sesión válida' } */
-  /* #swagger.responses[404] = { description: 'La sala no existe o pertenece a otro usuario' } */
+  /* #swagger.responses[403] = { description: 'Solo el anfitrión puede hacer cambios' } */
+  /* #swagger.responses[404] = { description: 'La sala no existe' } */
   await modificarSala(req.user!.uid, req.params.id, texto(req.body?.nombre, 'nombre', 60));
   res.sendStatus(204);
 });
@@ -76,47 +74,31 @@ router.delete('/:id', async (req, res) => {
   // #swagger.security = [{ "bearerAuth": [] }]
   /* #swagger.responses[204] = { description: 'Sala eliminada' } */
   /* #swagger.responses[401] = { description: 'Sin sesión válida' } */
-  /* #swagger.responses[404] = { description: 'La sala no existe o pertenece a otro usuario' } */
+  /* #swagger.responses[403] = { description: 'Solo el anfitrión puede hacer cambios' } */
+  /* #swagger.responses[404] = { description: 'La sala no existe' } */
   await modificarSala(req.user!.uid, req.params.id);
   res.sendStatus(204);
 });
 
-router.post('/:id/livekit-token', requireAuth, async (req, res) => {
+router.post('/:id/livekit-token', async (req, res) => {
+  // #swagger.tags = ['Salas']
+  // #swagger.summary = 'Entrega un token de LiveKit a un participante autorizado'
+  // #swagger.security = [{ "bearerAuth": [] }]
   const uid = req.user!.uid;
-
-  const id = req.params.id;
-  if (typeof id !== 'string') {
-    throw new HttpError(400, 'ID invalido');
+  const sala = await consultarSala(uid, req.params.id);
+  const perfil = await obtenerPerfil(uid);
+  if (!perfil) throw new HttpError(404, 'Perfil no encontrado');
+  const { LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_SERVER_URL } = process.env;
+  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET || !LIVEKIT_SERVER_URL) {
+    throw new HttpError(503, 'LiveKit no está configurado');
   }
-
-  // Mira si la sala existe
-  const sala = await consultarSala(id, uid);
-
-  // Consulta firebase
-  const perfil = await db.collection('users').doc(uid).get();
-  if (!perfil.exists) {
-    return res.status(404).json({ error: 'Perfil no encontrado' });
-  }
-
-  // nombre de usuario del video
-  const nombre: string = perfil.get('username') ?? req.user!.name ?? 'Participante';
-
-
-  // Generar token de LiveKit
-  const token = new AccessToken(process.env.LIVEKIT_API_KEY, process.env.LIVEKIT_API_SECRET, {
+  const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
     identity: uid,
-    name: nombre,
+    name: perfil.username,
     ttl: '2h',
   });
-
-  token.addGrant({
-    room: sala.id,
-    roomJoin: true,
-    canPublish: true,
-    canSubscribe: true,
-  });
-
-  res.json({ token: await token.toJwt(), serverURL: process.env.LIVEKIT_SERVER_URL });
+  token.addGrant({ room: sala.id, roomJoin: true, canPublish: true, canSubscribe: true });
+  res.json({ token: await token.toJwt(), serverURL: LIVEKIT_SERVER_URL });
 });
 
 export default router;

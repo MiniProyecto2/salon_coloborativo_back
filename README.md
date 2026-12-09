@@ -2,6 +2,22 @@
 
 Servidor backend de la aplicación web **Salón de Estudio Colaborativo en Tiempo Real** (Equipo 5 - Universidad del Valle). Expone una API REST autenticada con Firebase y guarda los datos en Firestore.
 
+## Videollamada y presentación
+
+El frontend se conecta al servicio Socket.IO mediante `VITE_REALTIME_URL` con el ID token de Firebase. Tras `room:join`, el cliente puede integrarse a la sesión WebRTC. Las pistas de cámara, micrófono y pantalla se transmiten por WebRTC entre navegadores.
+
+| Evento | Dirección | Contenido |
+| --- | --- | --- |
+| `av:join` | Cliente a servidor | Registra la sesión AV y devuelve `iceServers`. |
+| `av:participants` | Servidor a sala | Lista de sesiones AV con ID de conexión, nombre y estados `mic`, `cam` y `pantalla`. Se envía también a quienes llegan tarde. |
+| `av:signal` | Entre pares vía servidor | ID de conexión del destinatario y una oferta/respuesta SDP o candidato ICE. El servidor agrega el origen y comprueba la pertenencia a la sala. |
+| `av:state` | Cliente a servidor | Actualiza estados y responde `{ aceptado }`. Solo una sesión puede reservar la presentación a la vez. |
+| `av:leave` | Cliente a servidor | Retira la sesión AV. Al desconectar o cerrar la sala también se libera la presentación. |
+
+Configura `WEBRTC_ICE_URLS`, `WEBRTC_TURN_USERNAME` y `WEBRTC_TURN_CREDENTIAL` en el servicio de tiempo real antes de probar entre redes. Usa credenciales TURN dedicadas al servicio. El navegador las recibe después de que el servidor autoriza la sala. Configura CORS para el origen del frontend e indica la URL HTTPS del servicio en Vercel. La captura requiere HTTPS o localhost.
+
+Ejecuta la regresión local con `npx firebase-tools@14 emulators:exec --project demo-sprint45 --config test/firebase.json --only auth,firestore "npm test"`. El escenario comprueba salas, chat, presencia, aislamiento de ofertas y el turno de presentación. La transmisión entre dispositivos se comprueba desde la interfaz.
+
 ## Integrantes (Equipo 5)
 * **Sergio Andrés Rodríguez Trujillo** – 202372227
 * **Mosorongo Duarte Nicolas Felipe** – 202610121

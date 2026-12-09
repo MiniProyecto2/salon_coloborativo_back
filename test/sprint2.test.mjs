@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { io } from 'socket.io-client';
@@ -118,8 +118,8 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   assert.equal(room.ownerUid, a.localId);
   assert.deepEqual(await call('/rooms', 200, { token: tokenB }), []);
   const roomPath = `/rooms/${room.id}`;
-  await call(roomPath, 404, { method: 'PATCH', token: tokenB, body: { nombre: 'Ajena' } });
-  await call(roomPath, 404, { method: 'DELETE', token: tokenB });
+  await call(roomPath, 403, { method: 'PATCH', token: tokenB, body: { nombre: 'Ajena' } });
+  await call(roomPath, 403, { method: 'DELETE', token: tokenB });
   await call(roomPath, 204, { method: 'PATCH', token: tokenA, body: { nombre: 'Renombrada' } });
   const mine = await call('/rooms', 200, { token: tokenA });
   assert.equal(mine.find(item => item.id === room.id).nombre, 'Renombrada');
@@ -128,6 +128,94 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   await assert.rejects(connect(), /no autorizado/);
   await assert.rejects(connect('token-inválido'), /no autorizado/);
   assert.deepEqual(await connect(tokenA), { uid: a.localId });
+
+  // Sprint 3: dos cuentas, otra sala y reincorporación después de desconectarse.
+  const abierta = await call('/rooms', 201, { method: 'POST', token: tokenA, body: { ...body, publica: true } });
+  const abiertaPath = `/rooms/${abierta.id}`;
+  assert.equal((await call(abiertaPath, 200, { token: tokenB })).anfitrion, false);
+  assert.equal((await call(abiertaPath, 200, { token: tokenA })).anfitrion, true);
+  await call(`/rooms/${other.id}`, 403, { token: tokenB });
+  await call('/rooms/inexistente', 404, { token: tokenB });
+
+  function evento(socket, nombre, elegir = () => true) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        socket.off(nombre, recibir);
+        reject(new Error(`No se recibió ${nombre}`));
+      }, 6000);
+      function recibir(valor) {
+        if (!elegir(valor)) return;
+        clearTimeout(timer);
+        socket.off(nombre, recibir);
+        resolve(valor);
+      }
+      socket.on(nombre, recibir);
+    });
+  }
+
+  async function entrar(token, id) {
+    const socket = io(realtime, { auth: { token }, transports: ['websocket'], reconnection: false, autoConnect: false });
+    t.after(() => socket.disconnect());
+    const listo = evento(socket, 'session:ready');
+    socket.connect();
+    await listo;
+    return [socket, await socket.timeout(6000).emitWithAck('room:join', id)];
+  }
+
+  const [anfitrion, inicial] = await entrar(tokenA, abierta.id);
+  assert.deepEqual(inicial.pagina.mensajes, []);
+  const dosPersonas = evento(anfitrion, 'room:participants', personas => personas.length === 2);
+  const [invitado] = await entrar(tokenB, abierta.id);
+  assert.deepEqual((await dosPersonas).map(({ uid }) => uid).sort(), [a.localId, b.localId].sort());
+  const [aislado] = await entrar(tokenA, other.id);
+  const unirAV = socket => socket.timeout(5000).emitWithAck('av:join');
+  const medios = (socket, estado) => socket.timeout(5000).emitWithAck('av:state', estado);
+  assert.ok(Array.isArray((await unirAV(anfitrion)).iceServers));
+  assert.deepEqual(await medios(anfitrion, { cam: true, pantalla: true }), { aceptado: true });
+  const listaAV = evento(invitado, 'av:participants', lista => lista.length === 2);
+  await unirAV(invitado);
+  const actualAV = await listaAV;
+  assert.equal(actualAV.find(p => p.id === anfitrion.id).pantalla, true);
+  assert.equal(actualAV.find(p => p.id === anfitrion.id).cam, true);
+  assert.deepEqual(await medios(invitado, { pantalla: true }), { aceptado: false });
+  assert.deepEqual(await medios(anfitrion, { pantalla: false }), { aceptado: true });
+  assert.deepEqual(await medios(invitado, { pantalla: true }), { aceptado: true });
+  await unirAV(aislado);
+  let senalesAjenas = 0;
+  let senalesInvalidas = 0;
+  aislado.on('av:signal', () => senalesAjenas++);
+  invitado.on('av:signal', ({ candidato }) => { if (candidato && typeof candidato.candidate !== 'string') senalesInvalidas++; });
+  const descripcion = { type: 'offer', sdp: 'v=0\r\n' };
+  anfitrion.emit('av:signal', { destino: aislado.id, descripcion });
+  anfitrion.emit('av:signal', { destino: invitado.id, candidato: { candidate: 123 } });
+  const oferta = evento(invitado, 'av:signal', dato => Boolean(dato.descripcion));
+  anfitrion.emit('av:signal', { destino: invitado.id, descripcion });
+  assert.deepEqual(await oferta, { origen: anfitrion.id, descripcion });
+  let mensajesAjenos = 0;
+  aislado.on('room:message', () => mensajesAjenos++);
+  const enviar = (texto, id = randomUUID()) => anfitrion.timeout(6000).emitWithAck('room:send', { id, texto });
+  assert.ok((await enviar('    ')).error);
+  const primero = evento(invitado, 'room:message');
+  const primerId = randomUUID();
+  assert.equal((await enviar('Hola', primerId)).mensaje.uid, a.localId);
+  assert.equal((await primero).texto, 'Hola');
+  assert.equal((await enviar('Hola', primerId)).mensaje.id, primerId);
+  assert.equal((await enviar('Segundo')).mensaje.texto, 'Segundo');
+  const quedaAnfitrion = evento(anfitrion, 'room:participants', personas => personas.length === 1);
+  invitado.disconnect();
+  assert.equal((await quedaAnfitrion)[0].uid, a.localId);
+  const [reconectado, recarga] = await entrar(tokenB, abierta.id);
+  assert.deepEqual(recarga.pagina.mensajes.map(m => m.texto), ['Hola', 'Segundo']);
+  assert.equal(mensajesAjenos, 0);
+  assert.equal(senalesAjenas, 0);
+  assert.equal(senalesInvalidas, 0);
+  assert.deepEqual(await medios(anfitrion, { pantalla: true }), { aceptado: true });
+  const cambio = evento(reconectado, 'room:updated', sala => sala.nombre === 'Repaso');
+  await call(abiertaPath, 204, { method: 'PATCH', token: tokenA, body: { nombre: 'Repaso' } });
+  assert.equal((await cambio).nombre, 'Repaso');
+  const cierre = evento(reconectado, 'room:closed');
+  await call(abiertaPath, 204, { method: 'DELETE', token: tokenA });
+  await cierre;
 
   await call('/users/me', 204, { method: 'DELETE', token: tokenA });
   await call('/users/me', 401, { token: tokenA });
