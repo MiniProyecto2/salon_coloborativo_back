@@ -35,7 +35,7 @@ io.use(async (socket, next) => {
 const PAGE_SIZE = 50;
 type Cursor = { id: string; seconds: number; nanoseconds: number };
 type Mensaje = { id: string; uid: string; nombre: string; texto: string; fecha: Timestamp };
-type Participante = { uid: string; nombre: string };
+type Participante = { uid: string; nombre: string; photoURL: string | null };
 type Medios = { mic: boolean; cam: boolean; pantalla: boolean };
 
 const urlsIce = (process.env.WEBRTC_ICE_URLS ?? '').split(',').map(url => url.trim()).filter(url => /^(stuns?|turns?):/.test(url));
@@ -165,7 +165,7 @@ io.on('connection', socket => {
       salaParaUsuario(room, uid);
       if (!perfil) return responder({ error: 'Completa tu perfil para entrar a la sala.' });
       if (!socket.connected) return;
-      socket.data.persona = { uid, nombre: perfil.displayName };
+      socket.data.persona = { uid, nombre: perfil.displayName, photoURL: perfil.photoURL ?? null } satisfies Participante;
       await socket.join(destino);
       if (!socket.connected) return;
       canal = destino;

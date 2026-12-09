@@ -98,6 +98,8 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   await call('/rooms', 401);
   await profile(tokenA, username);
   await profile(tokenB, `b_${suffix}`);
+  const photoURL = 'https://example.com/avatar.jpg';
+  await call('/users/me', 200, { method: 'PATCH', token: tokenA, body: { photoURL } });
   const duplicateName = await call('/users/me', 409, {
     method: 'PATCH', token: tokenB, body: { username: username.toUpperCase() },
   });
@@ -166,7 +168,10 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   assert.deepEqual(inicial.pagina.mensajes, []);
   const dosPersonas = evento(anfitrion, 'room:participants', personas => personas.length === 2);
   const [invitado] = await entrar(tokenB, abierta.id);
-  assert.deepEqual((await dosPersonas).map(({ uid }) => uid).sort(), [a.localId, b.localId].sort());
+  const participantes = await dosPersonas;
+  assert.deepEqual(participantes.map(({ uid }) => uid).sort(), [a.localId, b.localId].sort());
+  assert.equal(participantes.find(p => p.uid === a.localId).photoURL, photoURL);
+  assert.equal(participantes.find(p => p.uid === b.localId).photoURL, null);
   const [aislado] = await entrar(tokenA, other.id);
   const unirAV = socket => socket.timeout(5000).emitWithAck('av:join');
   const medios = (socket, estado) => socket.timeout(5000).emitWithAck('av:state', estado);
