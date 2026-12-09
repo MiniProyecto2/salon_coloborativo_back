@@ -8,7 +8,11 @@ import { allowedOrigins } from './config/cors.js';
 
 const server = createServer((req, res) => {
   if (req.method === 'GET' && req.url === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ status: 'ok' }));
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+      status: 'ok',
+      presentacionesSimultaneas: true,
+      audioPantalla: true,
+    }));
     return;
   }
   res.writeHead(404).end();
@@ -36,7 +40,7 @@ const PAGE_SIZE = 50;
 type Cursor = { id: string; seconds: number; nanoseconds: number };
 type Mensaje = { id: string; uid: string; nombre: string; texto: string; fecha: Timestamp };
 type Participante = { uid: string; nombre: string; photoURL: string | null };
-type Medios = { mic: boolean; cam: boolean; pantalla: boolean };
+type Medios = { mic: boolean; cam: boolean; pantalla: boolean; audioPantalla: boolean };
 
 const urlsIce = (process.env.WEBRTC_ICE_URLS ?? '').split(',').map(url => url.trim()).filter(url => /^(stuns?|turns?):/.test(url));
 const iceServers = urlsIce.map(urls => urls.startsWith('turn')
@@ -47,7 +51,10 @@ function publicarMedios(canal: string) {
   const participantes = [];
   for (const id of io.sockets.adapter.rooms.get(canal) ?? []) {
     const miembro = io.sockets.sockets.get(id);
-    if (miembro?.data.medios) participantes.push({ id, ...miembro.data.persona, ...miembro.data.medios });
+    if (miembro?.data.medios) participantes.push({
+      id, ...miembro.data.persona, ...miembro.data.medios,
+      mediosSeparados: miembro.handshake.auth.mediosSeparados === true,
+    });
   }
   io.to(canal).emit('av:participants', participantes);
 }
@@ -107,7 +114,7 @@ io.on('connection', socket => {
 
   socket.on('av:join', (responder: unknown) => {
     if (!confirmar(responder) || !canal) return;
-    socket.data.medios ??= { mic: false, cam: false, pantalla: false } satisfies Medios;
+    socket.data.medios ??= { mic: false, cam: false, pantalla: false, audioPantalla: false } satisfies Medios;
     responder({ iceServers });
     publicarMedios(canal);
   });
@@ -123,13 +130,10 @@ io.on('connection', socket => {
     const estado = socket.data.medios as Medios;
     if (typeof entrada?.mic === 'boolean') estado.mic = entrada.mic;
     if (typeof entrada?.cam === 'boolean') estado.cam = entrada.cam;
-    let aceptado = true;
-    if (typeof entrada?.pantalla === 'boolean') {
-      aceptado = !entrada.pantalla || ![...(io.sockets.adapter.rooms.get(canal) ?? [])].some(id =>
-        id !== socket.id && io.sockets.sockets.get(id)?.data.medios?.pantalla === true);
-      if (aceptado) estado.pantalla = entrada.pantalla;
-    }
-    responder({ aceptado });
+    if (typeof entrada?.pantalla === 'boolean') estado.pantalla = entrada.pantalla;
+    if (typeof entrada?.audioPantalla === 'boolean') estado.audioPantalla = entrada.audioPantalla;
+    if (!estado.pantalla) estado.audioPantalla = false;
+    responder({ aceptado: true });
     publicarMedios(canal);
   });
 

@@ -156,7 +156,7 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   }
 
   async function entrar(token, id) {
-    const socket = io(realtime, { auth: { token }, transports: ['websocket'], reconnection: false, autoConnect: false });
+    const socket = io(realtime, { auth: { token, mediosSeparados: true }, transports: ['websocket'], reconnection: false, autoConnect: false });
     t.after(() => socket.disconnect());
     const listo = evento(socket, 'session:ready');
     socket.connect();
@@ -176,15 +176,21 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   const unirAV = socket => socket.timeout(5000).emitWithAck('av:join');
   const medios = (socket, estado) => socket.timeout(5000).emitWithAck('av:state', estado);
   assert.ok(Array.isArray((await unirAV(anfitrion)).iceServers));
-  assert.deepEqual(await medios(anfitrion, { cam: true, pantalla: true }), { aceptado: true });
+  assert.deepEqual(await medios(anfitrion, { cam: true, pantalla: true, audioPantalla: true }), { aceptado: true });
   const listaAV = evento(invitado, 'av:participants', lista => lista.length === 2);
   await unirAV(invitado);
   const actualAV = await listaAV;
   assert.equal(actualAV.find(p => p.id === anfitrion.id).pantalla, true);
   assert.equal(actualAV.find(p => p.id === anfitrion.id).cam, true);
-  assert.deepEqual(await medios(invitado, { pantalla: true }), { aceptado: false });
-  assert.deepEqual(await medios(anfitrion, { pantalla: false }), { aceptado: true });
+  assert.equal(actualAV.find(p => p.id === anfitrion.id).audioPantalla, true);
+  assert.equal(actualAV.find(p => p.id === anfitrion.id).mediosSeparados, true);
+  const ambas = evento(anfitrion, 'av:participants', lista => lista.length === 2 && lista.every(p => p.pantalla));
   assert.deepEqual(await medios(invitado, { pantalla: true }), { aceptado: true });
+  assert.equal((await ambas).find(p => p.id === invitado.id).audioPantalla, false);
+  const sigueInvitado = evento(invitado, 'av:participants', lista =>
+    lista.some(p => p.id === anfitrion.id && !p.pantalla) && lista.some(p => p.id === invitado.id && p.pantalla));
+  assert.deepEqual(await medios(anfitrion, { pantalla: false }), { aceptado: true });
+  assert.equal((await sigueInvitado).find(p => p.id === anfitrion.id).audioPantalla, false);
   await unirAV(aislado);
   let senalesAjenas = 0;
   let senalesInvalidas = 0;
