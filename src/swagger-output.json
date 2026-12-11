@@ -373,10 +373,16 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Sala accesible y rol del solicitante",
+            "schema": {
+              "$ref": "#/definitions/SalaConRol"
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Sin sesión válida",
+            "schema": {
+              "$ref": "#/definitions/Error"
+            }
           },
           "403": {
             "description": "Sala privada"
@@ -488,10 +494,22 @@
         ],
         "responses": {
           "200": {
-            "description": "OK"
+            "description": "Token temporal para la sala",
+            "schema": {
+              "$ref": "#/definitions/TokenLiveKit"
+            }
           },
           "401": {
-            "description": "Unauthorized"
+            "description": "Sin sesión válida"
+          },
+          "403": {
+            "description": "Sala privada"
+          },
+          "404": {
+            "description": "Sala o perfil no encontrado"
+          },
+          "503": {
+            "description": "LiveKit no está configurado"
           }
         },
         "security": [
@@ -631,6 +649,52 @@
         "message": {
           "type": "string",
           "example": "Conexión con Firestore funcionando"
+        }
+      }
+    },
+    "SalaConRol": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "example": "9u0XbRiQ30FP63sfwP4z"
+        },
+        "nombre": {
+          "type": "string",
+          "example": "Grupo de cálculo"
+        },
+        "materia": {
+          "type": "string",
+          "example": "Matemáticas"
+        },
+        "descripcion": {
+          "type": "string",
+          "example": "Preparación del parcial"
+        },
+        "publica": {
+          "type": "boolean",
+          "example": true
+        },
+        "createdAt": {
+          "type": "string",
+          "example": "2026-11-17T15:00:00.000Z"
+        },
+        "anfitrion": {
+          "type": "boolean",
+          "example": false
+        }
+      }
+    },
+    "TokenLiveKit": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string",
+          "example": "jwt-de-sala"
+        },
+        "serverURL": {
+          "type": "string",
+          "example": "wss://livekit.example.com"
         }
       }
     },
