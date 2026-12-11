@@ -10,7 +10,13 @@ import { allowedOrigins } from './config/cors.js';
 dotenv.config({ quiet: true });
 
 const app = express();
+app.disable('x-powered-by');
 
+app.use('/api/v1', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Content-Type-Options', 'nosniff');
+  next();
+});
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 app.use(express.json({ limit: '16kb' }));
 app.use(express.urlencoded({ extended: true, limit: '16kb' }));

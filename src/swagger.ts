@@ -40,6 +40,16 @@ const doc = {
       createdAt: '2026-11-17T15:00:00.000Z'
     },
     Diagnostico: { message: 'Conexión con Firestore funcionando' },
+    SalaConRol: {
+      id: '9u0XbRiQ30FP63sfwP4z',
+      nombre: 'Grupo de cálculo',
+      materia: 'Matemáticas',
+      descripcion: 'Preparación del parcial',
+      publica: true,
+      createdAt: '2026-11-17T15:00:00.000Z',
+      anfitrion: false
+    },
+    TokenLiveKit: { token: 'jwt-de-sala', serverURL: 'wss://livekit.example.com' },
     Error: { error: 'no autorizado' },
     ErrorValidacion: {
       error: 'Datos inválidos',

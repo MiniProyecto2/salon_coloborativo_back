@@ -6,6 +6,23 @@ Servidor backend de la aplicación web **Salón de Estudio Colaborativo en Tiemp
 
 El frontend se conecta al servicio Socket.IO mediante `VITE_REALTIME_URL` con el ID token de Firebase. Tras `room:join`, el cliente puede integrarse a la sesión WebRTC. Las pistas de cámara, micrófono y pantalla se transmiten por WebRTC entre navegadores.
 
+### Sesión, presencia y chat
+
+| Evento | Dirección | Contenido |
+| --- | --- | --- |
+| `session:ready` | Servidor a cliente | Confirma la autenticación con `{ uid }`. Al vencer el token el servidor cierra la conexión. |
+| `room:join` | Cliente a servidor | Recibe el ID de sala y devuelve `{ pagina }` o `{ error }`. Valida el acceso y el perfil. Si el historial inicial falla, devuelve `pagina: null`. |
+| `room:participants` | Servidor a sala | Publica la presencia con `uid`, `nombre` y `photoURL`. |
+| `room:updated` | Servidor a cliente | Envía los datos actuales de la sala y el indicador `anfitrion` para ese usuario. |
+| `room:closed` / `room:error` | Servidor a cliente | Notifica el cierre o la pérdida de acceso, o un error de seguimiento de la sala. |
+| `room:history` | Cliente a servidor | Recibe `null` para cargar la página más reciente o el cursor del mensaje más antiguo visible. Responde con `{ pagina: { mensajes, hayAnteriores } }` o `{ error }`. |
+| `room:send` | Cliente a servidor | Recibe `{ id, texto }` con un UUID y hasta 1000 caracteres. Confirma con `{ mensaje }` o `{ error }`. En un reintento conserva el mismo UUID para evitar duplicados. |
+| `room:message` | Servidor a sala | Publica un mensaje nuevo con `id`, `uid`, `nombre`, `texto`, `fecha` ISO y `cursor`. |
+
+El cursor de historial contiene `id`, `seconds` y `nanoseconds`. Al reconectar, el cliente vuelve a autenticar y entrar en la sala. Obtén un token vigente antes de iniciar una conexión nueva.
+
+### Señalización y medios
+
 | Evento | Dirección | Contenido |
 | --- | --- | --- |
 | `av:join` | Cliente a servidor | Registra la sesión AV y devuelve `iceServers`. |
@@ -55,8 +72,10 @@ src/
 | DELETE | `/users/me` | Privado | Elimina el perfil, las salas propias y la cuenta de Firebase Auth. Libera el nombre de usuario |
 | GET | `/rooms` | Privado | Lista las salas creadas por el usuario autenticado |
 | POST | `/rooms` | Privado | Crea una sala con ID generado en Firestore |
+| GET | `/rooms/:id` | Privado | Devuelve los datos de una sala accesible e indica si el solicitante es anfitrión |
 | PATCH | `/rooms/:id` | Privado | Renombra una sala propia con `{ "nombre": "..." }` |
 | DELETE | `/rooms/:id` | Privado | Elimina una sala propia |
+| POST | `/rooms/:id/livekit-token` | Privado | Emite un token temporal cuando LiveKit está configurado y el solicitante tiene acceso |
 | GET | `/1/:id` | Privado | Consulta de prueba a Firestore |
 
 Firestore reserva el nombre de usuario sin distinguir mayúsculas. Firebase Auth es la fuente del correo y comprueba su unicidad. Ambas colisiones devuelven `409` con el campo en `details`. Para salas ajenas se devuelve el mismo `404` que para un ID inexistente.
