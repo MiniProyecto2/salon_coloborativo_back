@@ -83,6 +83,11 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   }
 
   const suffix = randomBytes(4).toString('hex');
+  const sinSesion = await fetch(`${api}/api/v1/users/me`, { signal: AbortSignal.timeout(5000) });
+  assert.equal(sinSesion.status, 401);
+  assert.equal(sinSesion.headers.get('cache-control'), 'no-store');
+  assert.equal(sinSesion.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(sinSesion.headers.get('x-powered-by'), null);
   const emailA = `a-${suffix}@example.com`;
   const emailB = `b-${suffix}@example.com`;
   const newEmail = `nuevo-${suffix}@example.com`;
