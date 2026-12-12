@@ -178,6 +178,57 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   assert.equal(participantes.find(p => p.uid === a.localId).photoURL, photoURL);
   assert.equal(participantes.find(p => p.uid === b.localId).photoURL, null);
   const [aislado] = await entrar(tokenA, other.id);
+  const estadoPizarra = socket => socket.timeout(5000).emitWithAck('pizarra:estado');
+  const trazoA = [20, 40, 100, 200];
+  const trazoB = [80, 30, 50, 100];
+  let trazosAjenos = 0;
+  aislado.on('pizarra:segmento', () => trazosAjenos++);
+  const recibeB = evento(invitado, 'pizarra:segmento');
+  anfitrion.emit('pizarra:segmento', [0, 0, 1000001, 0]);
+  anfitrion.emit('pizarra:segmento', trazoA);
+  assert.deepEqual(await recibeB, trazoA);
+  const recibeA = evento(anfitrion, 'pizarra:segmento', dato => dato[0] === trazoB[0]);
+  invitado.emit('pizarra:segmento', trazoB);
+  assert.deepEqual(await recibeA, trazoB);
+  assert.deepEqual(await estadoPizarra(aislado), { segmentos: [], llena: false });
+  assert.equal(trazosAjenos, 0);
+  const relojCompartido = evento(invitado, 'pomodoro:estado');
+  anfitrion.emit('pomodoro:accion', 'estudio25');
+  const inicioReloj = await relojCompartido;
+  assert.equal(inicioReloj.pomodoro.fin - inicioReloj.ahora, 25 * 60_000);
+  const pausaCompartida = evento(invitado, 'pomodoro:estado');
+  invitado.emit('pomodoro:accion', 'descanso');
+  anfitrion.emit('pomodoro:accion', 'pausar');
+  assert.equal((await pausaCompartida).pomodoro.fin, null);
+  const materiales = evento(anfitrion, 'recursos:estado');
+  assert.deepEqual(await invitado.timeout(5000).emitWithAck('recursos:agregar', {
+    titulo: 'Guía de prueba', url: 'https://example.com/guia.pdf',
+  }), { aceptado: true });
+  assert.equal((await materiales)[0].titulo, 'Guía de prueba');
+  const pdfCompartido = evento(invitado, 'pizarra:pdf');
+  const pdf = Buffer.from('%PDF-1.7\n%%EOF');
+  assert.deepEqual(await anfitrion.timeout(5000).emitWithAck('pizarra:importar', {
+    nombre: 'prueba.pdf', archivo: pdf,
+  }), { aceptado: true });
+  assert.deepEqual((await pdfCompartido).archivo, pdf);
+  const dibujoRestringido = evento(invitado, 'moderacion:estado', estado => !estado.dibujo);
+  anfitrion.emit('moderacion:accion', { accion: 'dibujo' });
+  await dibujoRestringido;
+  invitado.emit('pizarra:segmento', [1, 1, 2, 2]);
+  assert.deepEqual((await estadoPizarra(invitado)).segmentos, [trazoA, trazoB]);
+  const esperaActivada = evento(invitado, 'moderacion:estado', estado => estado.espera);
+  anfitrion.emit('moderacion:accion', { accion: 'espera' });
+  await esperaActivada;
+  const [enEspera, respuestaEspera] = await entrar(tokenB, abierta.id);
+  assert.deepEqual(respuestaEspera, { espera: true });
+  const permiso = evento(enEspera, 'room:admitted');
+  anfitrion.emit('moderacion:accion', { accion: 'admitir', uid: b.localId });
+  await permiso;
+  assert.ok((await enEspera.timeout(5000).emitWithAck('room:join', abierta.id)).pagina);
+  enEspera.disconnect();
+  const herramientasAisladas = await aislado.timeout(5000).emitWithAck('herramientas:estado');
+  assert.equal(herramientasAisladas.pomodoro, null);
+  assert.deepEqual(herramientasAisladas.recursos, []);
   const unirAV = socket => socket.timeout(5000).emitWithAck('av:join');
   const medios = (socket, estado) => socket.timeout(5000).emitWithAck('av:state', estado);
   const { iceServers } = await unirAV(anfitrion);
@@ -191,6 +242,15 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   assert.equal(actualAV.find(p => p.id === anfitrion.id).cam, true);
   assert.equal(actualAV.find(p => p.id === anfitrion.id).audioPantalla, true);
   assert.equal(actualAV.find(p => p.id === anfitrion.id).mediosSeparados, true);
+  const micActivado = evento(anfitrion, 'av:participants', lista => lista.some(p => p.id === invitado.id && p.mic));
+  await medios(invitado, { mic: true });
+  await micActivado;
+  const micBloqueado = evento(invitado, 'moderacion:estado', estado => estado.micros.includes(b.localId));
+  anfitrion.emit('moderacion:accion', { accion: 'micro', uid: b.localId });
+  await micBloqueado;
+  const micSigueApagado = evento(anfitrion, 'av:participants');
+  await medios(invitado, { mic: true });
+  assert.equal((await micSigueApagado).find(p => p.id === invitado.id).mic, false);
   const ambas = evento(anfitrion, 'av:participants', lista => lista.length === 2 && lista.every(p => p.pantalla));
   assert.deepEqual(await medios(invitado, { pantalla: true }), { aceptado: true });
   assert.equal((await ambas).find(p => p.id === invitado.id).audioPantalla, false);
@@ -228,6 +288,7 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   assert.equal((await quedaAnfitrion)[0].uid, a.localId);
   const [reconectado, recarga] = await entrar(tokenB, abierta.id);
   assert.deepEqual(recarga.pagina.mensajes.map(m => m.texto), ['Hola', 'Segundo']);
+  assert.deepEqual(await estadoPizarra(reconectado), { segmentos: [trazoA, trazoB], llena: false });
   assert.equal(mensajesAjenos, 0);
   assert.equal(senalesAjenas, 0);
   assert.equal(senalesInvalidas, 0);
@@ -235,7 +296,12 @@ test('TS-02: perfiles, propiedad de salas, borrado y Socket.IO', { timeout: 90_0
   const cambio = evento(reconectado, 'room:updated', sala => sala.nombre === 'Repaso');
   await call(abiertaPath, 204, { method: 'PATCH', token: tokenA, body: { nombre: 'Repaso' } });
   assert.equal((await cambio).nombre, 'Repaso');
-  const cierre = evento(reconectado, 'room:closed');
+  const expulsado = evento(reconectado, 'room:expelled');
+  anfitrion.emit('moderacion:accion', { accion: 'expulsar', uid: b.localId });
+  await expulsado;
+  const [, regresoBloqueado] = await entrar(tokenB, abierta.id);
+  assert.match(regresoBloqueado.error, /retiró tu acceso/);
+  const cierre = evento(anfitrion, 'room:closed');
   await call(abiertaPath, 204, { method: 'DELETE', token: tokenA });
   await cierre;
 

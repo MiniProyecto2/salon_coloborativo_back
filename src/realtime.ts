@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { Server } from 'socket.io';
 import { FieldPath, Timestamp } from 'firebase-admin/firestore';
 import { idSalaValido, rooms, salaParaUsuario } from './repositories/roomRepository.js';
@@ -22,6 +23,7 @@ const server = createServer((req, res) => {
       status: 'ok',
       presentacionesSimultaneas: true,
       audioPantalla: true,
+      herramientasSala: true,
       ice: { stun: iceServers.some(({ urls }) => /^stuns?:/.test(urls)), turn: tieneTurn },
     }));
     return;
@@ -52,6 +54,39 @@ type Cursor = { id: string; seconds: number; nanoseconds: number };
 type Mensaje = { id: string; uid: string; nombre: string; texto: string; fecha: Timestamp };
 type Participante = { uid: string; nombre: string; photoURL: string | null };
 type Medios = { mic: boolean; cam: boolean; pantalla: boolean; audioPantalla: boolean };
+type Segmento = [number, number, number, number];
+const pizarras = new Map<string, Segmento[]>();
+const MAX_SEGMENTOS = 5000;
+type Pomodoro = { fase: 'estudio' | 'descanso'; fin: number | null; restante: number };
+type RecursoSala = { id: string; titulo: string; url: string };
+const pomodoros = new Map<string, Pomodoro>();
+const recursosPorSala = new Map<string, RecursoSala[]>();
+const pdfsPizarra = new Map<string, { nombre: string; archivo: Buffer }>();
+type Moderacion = { espera: boolean; dibujo: boolean; admitidos: Set<string>; expulsados: Set<string>;
+  pendientes: Map<string, Participante>; micros: Set<string> };
+const moderacion = new Map<string, Moderacion>();
+
+function estadoModeracion(canal: string, anfitrion: boolean) {
+  const actual = moderacion.get(canal);
+  return {
+    espera: actual?.espera ?? false,
+    dibujo: actual?.dibujo ?? true,
+    pendientes: anfitrion ? [...(actual?.pendientes.values() ?? [])] : [],
+    micros: [...(actual?.micros ?? [])],
+  };
+}
+
+function publicarModeracion(canal: string) {
+  for (const id of io.sockets.adapter.rooms.get(canal) ?? []) {
+    const miembro = io.sockets.sockets.get(id);
+    miembro?.emit('moderacion:estado', estadoModeracion(canal, miembro.data.anfitrion === true));
+  }
+}
+
+function segmentoValido(valor: unknown): valor is Segmento {
+  return Array.isArray(valor) && valor.length === 4
+    && valor.every(coord => Number.isInteger(coord) && Math.abs(coord) <= 1_000_000);
+}
 
 function publicarMedios(canal: string) {
   const participantes = [];
@@ -97,7 +132,10 @@ io.on('connection', socket => {
   let canal: string | undefined;
   let cancelar: (() => void) | undefined;
   let incorporando = false;
+  let anfitrion = false;
   let enviando = false;
+  let inicioVentanaPizarra = 0;
+  let segmentosEnVentana = 0;
   const expiration = setTimeout(() => socket.disconnect(true), Math.max(0, socket.data.expiresAt - Date.now()));
 
   function salir() {
@@ -108,15 +146,179 @@ io.on('connection', socket => {
     canal = undefined;
     delete socket.data.medios;
     socket.leave(anterior);
+    if (!io.sockets.adapter.rooms.has(anterior)) {
+      for (const id of moderacion.get(anterior)?.pendientes.keys() ?? []) {
+        io.sockets.sockets.get(id)?.emit('room:admitted');
+      }
+      pizarras.delete(anterior);
+      pomodoros.delete(anterior);
+      recursosPorSala.delete(anterior);
+      moderacion.delete(anterior);
+      pdfsPizarra.delete(anterior);
+    }
     presencia(anterior);
     publicarMedios(anterior);
   }
 
   socket.once('disconnect', () => {
     clearTimeout(expiration);
+    for (const [sala, estado] of moderacion) {
+      if (estado.pendientes.delete(socket.id)) publicarModeracion(sala);
+    }
     salir();
   });
   socket.emit('session:ready', { uid });
+
+  socket.on('herramientas:estado', (responder: unknown) => {
+    if (canal && confirmar(responder)) responder({
+      pomodoro: pomodoros.get(canal) ?? null,
+      recursos: recursosPorSala.get(canal) ?? [],
+      ahora: Date.now(),
+      moderacion: estadoModeracion(canal, anfitrion),
+    });
+  });
+
+  socket.on('pomodoro:accion', (accion: unknown) => {
+    if (!canal || !anfitrion) return;
+    const actual = pomodoros.get(canal);
+    const ahora = Date.now();
+    const restante = actual ? Math.max(0, actual.fin === null ? actual.restante : actual.fin - ahora) : 0;
+    let siguiente: Pomodoro;
+    switch (accion) {
+      case 'estudio25':
+      case 'estudio50':
+      case 'descanso': {
+        const minutos = accion === 'descanso' ? 5 : accion === 'estudio25' ? 25 : 50;
+        siguiente = { fase: accion === 'descanso' ? 'descanso' : 'estudio', fin: ahora + minutos * 60_000, restante: 0 };
+        break;
+      }
+      case 'pausar':
+        if (!actual?.fin || !restante) return;
+        siguiente = { ...actual, fin: null, restante };
+        break;
+      case 'reanudar':
+        if (!actual || actual.fin !== null || !restante) return;
+        siguiente = { ...actual, fin: ahora + restante, restante: 0 };
+        break;
+      case 'extender':
+        if (!actual || !restante || restante >= 90 * 60_000) return;
+        siguiente = actual.fin === null
+          ? { ...actual, restante: restante + 5 * 60_000 }
+          : { ...actual, fin: ahora + restante + 5 * 60_000 };
+        break;
+      default: return;
+    }
+    pomodoros.set(canal, siguiente);
+    io.to(canal).emit('pomodoro:estado', { pomodoro: siguiente, ahora });
+  });
+
+  socket.on('recursos:agregar', (entrada: { titulo?: unknown; url?: unknown } | null, responder: unknown) => {
+    if (!canal || !confirmar(responder)) return;
+    const titulo = typeof entrada?.titulo === 'string' ? entrada.titulo.trim() : '';
+    const enlace = typeof entrada?.url === 'string' ? entrada.url.trim() : '';
+    const url = enlace.length <= 2048 && URL.canParse(enlace) ? new URL(enlace) : null;
+    if (!titulo || titulo.length > 100 || url?.protocol !== 'https:' || url.username || url.password) {
+      responder({ error: 'Escribe un título y una URL HTTPS válida.' });
+      return;
+    }
+    const recursos = recursosPorSala.get(canal) ?? [];
+    if (recursos.length >= 50) return responder({ error: 'La sala ya tiene 50 enlaces compartidos.' });
+    recursos.push({ id: randomUUID(), titulo, url: url.href });
+    recursosPorSala.set(canal, recursos);
+    io.to(canal).emit('recursos:estado', recursos);
+    responder({ aceptado: true });
+  });
+
+  socket.on('moderacion:accion', (entrada: { accion?: unknown; uid?: unknown } | null) => {
+    if (!canal || !anfitrion) return;
+    const actual = moderacion.get(canal) ?? {
+      espera: false, dibujo: true, admitidos: new Set<string>(), expulsados: new Set<string>(),
+      pendientes: new Map<string, Participante>(), micros: new Set<string>(),
+    };
+    const objetivo = entrada?.uid;
+    switch (entrada?.accion) {
+      case 'espera': actual.espera = !actual.espera; break;
+      case 'dibujo': actual.dibujo = !actual.dibujo; break;
+      case 'admitir':
+        if (typeof objetivo !== 'string' || ![...actual.pendientes.values()].some(p => p.uid === objetivo)) return;
+        actual.admitidos.add(objetivo);
+        break;
+      case 'micro':
+      case 'expulsar': {
+        if (typeof objetivo !== 'string' || objetivo === uid) return;
+        const sesiones = [...(io.sockets.adapter.rooms.get(canal) ?? [])]
+          .map(id => io.sockets.sockets.get(id)).filter(s => s?.data.uid === objetivo);
+        if (!sesiones.length) return;
+        if (entrada.accion === 'micro') {
+          if (!actual.micros.delete(objetivo)) actual.micros.add(objetivo);
+          if (actual.micros.has(objetivo)) {
+            for (const sesion of sesiones) if (sesion?.data.medios) sesion.data.medios.mic = false;
+            publicarMedios(canal);
+          }
+        } else {
+          actual.expulsados.add(objetivo);
+          for (const sesion of sesiones) sesion?.emit('room:expelled');
+          for (const sesion of sesiones) sesion?.disconnect(true);
+        }
+        break;
+      }
+      default: return;
+    }
+    moderacion.set(canal, actual);
+    for (const [id, persona] of actual.pendientes) {
+      if (!actual.espera || actual.admitidos.has(persona.uid)) {
+        actual.pendientes.delete(id);
+        io.sockets.sockets.get(id)?.emit('room:admitted');
+      }
+    }
+    publicarModeracion(canal);
+  });
+
+  socket.on('pizarra:estado', (responder: unknown) => {
+    if (!canal || !confirmar(responder)) return;
+    const segmentos = pizarras.get(canal) ?? [];
+    responder({ segmentos, llena: segmentos.length >= MAX_SEGMENTOS });
+  });
+
+  socket.on('pizarra:pdf', (responder: unknown) => {
+    if (!canal || !confirmar(responder)) return;
+    responder({ pdf: pdfsPizarra.get(canal) ?? null });
+  });
+
+  socket.on('pizarra:importar', (entrada: { nombre?: unknown; archivo?: unknown } | null, responder: unknown) => {
+    if (!canal || !confirmar(responder)) return;
+    if (!anfitrion && moderacion.get(canal)?.dibujo === false) return responder({ error: 'El anfitrión restringió la edición.' });
+    const nombre = typeof entrada?.nombre === 'string' ? entrada.nombre.trim().slice(0, 120) : '';
+    const archivo = entrada?.archivo;
+    if (!nombre || !Buffer.isBuffer(archivo) || archivo.length > 750_000 || archivo.subarray(0, 5).toString() !== '%PDF-') {
+      return responder({ error: 'Selecciona un PDF de hasta 750 kB.' });
+    }
+    const pdf = { nombre, archivo };
+    pdfsPizarra.set(canal, pdf);
+    io.to(canal).emit('pizarra:pdf', pdf);
+    responder({ aceptado: true });
+  });
+
+  socket.on('pizarra:segmento', (entrada: unknown) => {
+    if (!canal || !segmentoValido(entrada) || (!anfitrion && moderacion.get(canal)?.dibujo === false)) return;
+    const ahora = Date.now();
+    if (ahora - inicioVentanaPizarra >= 1000) {
+      inicioVentanaPizarra = ahora;
+      segmentosEnVentana = 0;
+    }
+    if (++segmentosEnVentana > 80) return;
+
+    const segmentos = pizarras.get(canal) ?? [];
+    if (segmentos.length >= MAX_SEGMENTOS) return;
+    segmentos.push(entrada);
+    pizarras.set(canal, segmentos);
+    io.to(canal).emit('pizarra:segmento', entrada);
+    socket.to(canal).volatile.emit('pizarra:puntero', {
+      id: socket.id, nombre: (socket.data.persona as Participante).nombre,
+      x: entrada[2], y: entrada[3],
+    });
+    if (segmentos.length === MAX_SEGMENTOS) io.to(canal).emit('pizarra:llena');
+  });
 
   socket.on('av:join', (responder: unknown) => {
     if (!confirmar(responder) || !canal) return;
@@ -134,7 +336,7 @@ io.on('connection', socket => {
   socket.on('av:state', (entrada: Partial<Medios> | null, responder: unknown) => {
     if (!confirmar(responder) || !canal || !socket.data.medios) return;
     const estado = socket.data.medios as Medios;
-    if (typeof entrada?.mic === 'boolean') estado.mic = entrada.mic;
+    if (typeof entrada?.mic === 'boolean') estado.mic = entrada.mic && !moderacion.get(canal)?.micros.has(uid);
     if (typeof entrada?.cam === 'boolean') estado.cam = entrada.cam;
     if (typeof entrada?.pantalla === 'boolean') estado.pantalla = entrada.pantalla;
     if (typeof entrada?.audioPantalla === 'boolean') estado.audioPantalla = entrada.audioPantalla;
@@ -175,16 +377,27 @@ io.on('connection', socket => {
     const destino = 'sala:' + id;
     try {
       const [room, perfil] = await Promise.all([ref.get(), obtenerPerfil(uid)]);
-      salaParaUsuario(room, uid);
+      anfitrion = salaParaUsuario(room, uid).anfitrion;
       if (!perfil) return responder({ error: 'Completa tu perfil para entrar a la sala.' });
       if (!socket.connected) return;
       socket.data.persona = { uid, nombre: perfil.displayName, photoURL: perfil.photoURL ?? null } satisfies Participante;
+      const control = moderacion.get(destino);
+      if (control?.expulsados.has(uid)) return responder({ error: 'El anfitrión retiró tu acceso a esta sesión.' });
+      if (!anfitrion && control?.espera && !control.admitidos.has(uid)) {
+        control.pendientes.set(socket.id, socket.data.persona);
+        publicarModeracion(destino);
+        return responder({ espera: true });
+      }
+      socket.data.anfitrion = anfitrion;
       await socket.join(destino);
       if (!socket.connected) return;
       canal = destino;
       cancelar = ref.onSnapshot(snapshot => {
         try {
-          socket.emit('room:updated', salaParaUsuario(snapshot, uid));
+          const actualizada = salaParaUsuario(snapshot, uid);
+          anfitrion = actualizada.anfitrion;
+          socket.data.anfitrion = anfitrion;
+          socket.emit('room:updated', actualizada);
         } catch {
           socket.emit('room:closed');
           salir();
@@ -195,7 +408,7 @@ io.on('connection', socket => {
       });
       const pagina = await historial(mensajes).catch(() => null);
       if (!socket.connected || canal !== destino) return;
-      responder({ pagina });
+      responder({ pagina, moderacion: estadoModeracion(destino, anfitrion) });
       presencia(destino);
     } catch (error) {
       salir();
