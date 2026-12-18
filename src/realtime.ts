@@ -49,6 +49,8 @@ io.use(async (socket, next) => {
   }
 });
 
+const LIMITE_MENSAJES = 10;
+const VENTANA_MENSAJES_MS = 60_000;
 const PAGE_SIZE = 50;
 type Cursor = { id: string; seconds: number; nanoseconds: number };
 type Mensaje = { id: string; uid: string; nombre: string; texto: string; fecha: Timestamp };
@@ -136,6 +138,7 @@ io.on('connection', socket => {
   let enviando = false;
   let inicioVentanaPizarra = 0;
   let segmentosEnVentana = 0;
+  let marcasMensajes: number[] = [];
   const expiration = setTimeout(() => socket.disconnect(true), Math.max(0, socket.data.expiresAt - Date.now()));
 
   function salir() {
@@ -443,9 +446,19 @@ io.on('connection', socket => {
     if (!confirmar(responder) || !canal || enviando) return;
     const texto = typeof input?.texto === 'string' ? input.texto.trim() : '';
     const id = input?.id;
+
     if (!texto || texto.length > 1000 || typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) {
       return responder({ error: 'Escribe un mensaje de hasta 1000 caracteres.' });
     }
+
+    const ahora = Date.now();
+    marcasMensajes = marcasMensajes.filter(marca => ahora - marca < VENTANA_MENSAJES_MS);
+    if (marcasMensajes.length >= LIMITE_MENSAJES) {
+      return responder({ error: 'Has alcanzado el límite de mensajes por minuto. Espera un momento e inténtalo de nuevo.' });
+    }
+
+    marcasMensajes.push(ahora);
+
     const actual = canal;
     const ref = rooms.doc(actual.slice('sala:'.length));
     const msg = ref.collection('mensajes').doc(id);
